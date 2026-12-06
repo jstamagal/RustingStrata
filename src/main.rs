@@ -267,13 +267,13 @@ struct Engine {
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
     #[arg(long)]
     backend: Option<String>,
-    /// GPU index, or several separated by commas (such as 0,1) to split the layers over those GPUs in proportion to
-    /// their free VRAM.
+    /// GPU index, or several separated by commas (such as 0,1). The main engine splits layers by free VRAM;
+    /// specialized models use their own placement.
     #[arg(long, default_value = "0", value_delimiter = ',')]
     device: Vec<usize>,
-    /// Share of the layers per device of a `--device 0,1` split, in `--device` order (such as 30,70 to give a card
-    /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM].
-    #[arg(long)]
+    /// Shares of whole layers (not individual tensors) in `--device` order, such as 30,70
+    /// [default: in proportion to free VRAM].
+    #[arg(long, visible_alias = "tensor-split")]
     split: Option<String>,
     /// Run the first layers on RustingStrata workers at HOST:PORT (see docs/RPC.md).
     #[arg(long, value_delimiter = ',')]
@@ -674,6 +674,13 @@ impl Engine {
         })?;
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
+        }
+        if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()).filter(|a| rusting_strata::config::OWN_ARCHS.contains(a)) {
+            if self.split.is_some() {
+                say!("note: --split/--tensor-split is ignored by '{arch}'; this model uses its own GPU placement");
+            } else if std::env::var_os("STRATA_SPLIT").is_some_and(|v| !v.is_empty()) {
+                say!("note: STRATA_SPLIT is ignored by '{arch}'; this model uses its own GPU placement");
+            }
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
@@ -2189,12 +2196,11 @@ enum Cmd {
         vram_margin: Vec<String>,
         #[arg(long)]
         backend: Option<String>,
-        /// GPU index, or several separated by commas (such as 0,1) to calibrate the layer split over those GPUs.
+        /// GPU index, or several separated by commas (such as 0,1) to measure on those GPUs.
         #[arg(long, default_value = "0", value_delimiter = ',')]
         device: Vec<usize>,
-        /// Share of the layers per device, as `--split` of the other commands: calibrate with this split and do not
-        /// measure others.
-        #[arg(long)]
+        /// Accepted for consistency with inference commands; calibration uses the free-VRAM split instead.
+        #[arg(long, visible_alias = "tensor-split")]
         split: Option<String>,
         /// Accepted for consistency with the other commands; calibration always uses the base model.
         #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
@@ -2964,7 +2970,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if r.expert_stats().is_some_and(|s| s.cached) { say!("experts on the CPU: {:.1}% of the gen time", 100.0 * (r.cpu_secs() - cpu0) / tg); }
             let ms = |s: f64| 1e3 * s / out.len().max(1) as f64;
             for (i, ((a, b), (a0, b0))) in r.split_secs().into_iter().zip(split0).enumerate() {
-                say!("device {i}: {:.2} ms/token forward, {:.2} ms/token copy to the next device", ms(a - a0), ms(b - b0));
+                say!("device {}: {:.2} ms/token forward, {:.2} ms/token copy to the next device", engine.device[i], ms(a - a0), ms(b - b0));
             }
             if !r.split_secs().is_empty() { say!("gen total {:.2} ms/token", ms(tg)); }
             r.finish()?;
@@ -4946,7 +4952,6 @@ fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Opti
 }
 
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
-    backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
@@ -5070,7 +5075,6 @@ fn spec_baseline(s: &CalibSettings) -> Knobs {
 /// The `spec` subcommand: one task-specific sweep of speculative settings, written under `spec` in the calibration
 /// file. It uses the same budgeted search, with each task as its own workload so acceptance can differ by corpus.
 fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
-    backend::check_devices(s.backend.as_deref(), &s.device)?;
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
@@ -7951,6 +7955,27 @@ mod calibrate_cli_tests {
     use super::*;
 
     #[test]
+    fn tensor_split_is_the_visible_alias_for_layer_shares() {
+        for flag in ["--split", "--tensor-split"] {
+            let args = ["--model", "m.gguf", "--backend", "hip", "--device", "1,0", flag, "70,30"];
+            let parse = |prefix: &[&str]| Cli::try_parse_from(prefix.iter().chain(&args).copied()).unwrap().cmd.unwrap();
+            let (device, split) = match parse(&["rustingstrata", "bench"]) {
+                Cmd::Bench { engine, .. } => (engine.device, engine.split),
+                _ => unreachable!(),
+            };
+            assert_eq!(device, [1, 0]);
+            assert_eq!(split_arg(split.as_deref(), device.len()).unwrap(), Some(vec![70.0, 30.0]));
+            assert!(matches!(parse(&["rustingstrata", "calibrate"]), Cmd::Calibrate { device, split, .. }
+                if device == [1, 0] && split.as_deref() == Some("70,30")));
+        }
+        for cmd in ["bench", "calibrate"] {
+            let help = Cli::try_parse_from(["rustingstrata", cmd, "--help"]).err().unwrap().to_string();
+            assert!(help.contains("--tensor-split"), "{help}");
+            if cmd == "calibrate" { assert!(help.contains("free-VRAM split"), "{help}"); }
+        }
+    }
+
+    #[test]
     fn a_failing_baseline_does_not_abort_the_search_setup() {
         let (ms, ok) = baseline_samples(Ok(vec![Measurement { prefill_tok_s: 10.0, decode_tok_s: 5.0, ..Default::default() }]));
         assert!(ok.is_none());
@@ -8094,7 +8119,7 @@ mod calibrate_cli_tests {
             "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16",
             "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
             "--cpu-frac", "0.5", "--host-share", "4", "--arena", "--pin", "--prefill-cpu",
-            "--backend", "vulkan", "--device", "1,0", "--split", "30,70", "--vram-margin", "0:512,1:256",
+            "--backend", "hip", "--device", "1,0", "--tensor-split", "30,70", "--vram-margin", "0:512,1:256",
             "--mtp-model", "head.gguf",
         ]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("wrong command") };
@@ -8102,7 +8127,7 @@ mod calibrate_cli_tests {
         let s = serve_calib_settings(Path::new("m.gguf"), &engine, &mb);
         assert_eq!(s.ctx, 32768);
         assert_eq!(s.kv, "turbo4-3");
-        assert_eq!(s.backend.as_deref(), Some("vulkan"));
+        assert_eq!(s.backend.as_deref(), Some("hip"));
         assert_eq!(s.device, vec![1, 0]);
         assert_eq!(s.vram_margin, vec!["256", "512"]);
         assert_eq!(s.aux, Some(("--mtp-model", PathBuf::from("head.gguf"))));
@@ -8127,7 +8152,7 @@ mod calibrate_cli_tests {
         assert_eq!(bench.cpu_frac, Some(0.5));
         assert_eq!(bench.host_share, 4);
         assert!(bench.arena && bench.pin && bench.prefill_cpu);
-        assert_eq!(bench.backend.as_deref(), Some("vulkan"));
+        assert_eq!(bench.backend.as_deref(), Some("hip"));
         assert_eq!(bench.device, vec![1, 0]);
         // `calibrate` intentionally uses the free-VRAM split across `--device` and ignores `--split` (docs/CALIBRATION.md).
         assert_eq!(bench.split, None);

@@ -1097,7 +1097,7 @@ impl<'a> GpuModel<'a> {
         let mut parts = vec![];
         for (i, gpu) in gpus.into_iter().enumerate() {
             let r = ends[i]..ends[i + 1];
-            ensure!(!r.is_empty(), "device {i} gets no layers ({:.0}% of {n}, free VRAM {:.0} MB; see --split)", 100.0 * share[i] / total, free[i] / 1048576.0);
+            ensure!(!r.is_empty(), "split part {i} gets no layers ({:.0}% of {n}, free VRAM {:.0} MB; see --split)", 100.0 * share[i] / total, free[i] / 1048576.0);
             ensure!(ple.iter().all(|il| r.contains(il)) || !ple.iter().any(|il| r.contains(il)), "the PLE layers would be split across devices");
             crate::say!("{} ({}): layers {}..{}, host-to-VRAM copy {:.0} MB/s", gpu.device(), gpu.name(), r.start, r.end, rates[i]);
             parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto)?);

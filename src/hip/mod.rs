@@ -119,6 +119,7 @@ pub struct Gpu {
     /// region while the card reads the previous one (expert streaming in prefill).
     staging: Mutex<Staging>,
     blas: Option<ffi::Blas>,
+    fallback: BlasFallback,
     att_kv: std::cell::RefCell<Option<Buf>>,
     att_q: std::cell::RefCell<Option<Buf>>,
     att_s: std::cell::RefCell<Option<Buf>>,
@@ -301,7 +302,7 @@ impl Gpu {
                 Ok(())
             };
             if let Err(e) = one(self) {
-                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                if i > 0 { self.fallback.moe_partial.store(true, std::sync::atomic::Ordering::Relaxed); }
                 return Err(e);
             }
         }
@@ -417,7 +418,7 @@ impl Gpu {
                 Ok(())
             };
             if let Err(e) = one(self) {
-                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                if i > 0 { self.fallback.moe_partial.store(true, std::sync::atomic::Ordering::Relaxed); }
                 return Err(e);
             }
             i += b;
@@ -444,7 +445,7 @@ impl Gpu {
                 Ok(())
             })();
             if let Err(e) = done {
-                if n0 > 0 { DENSE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                if n0 > 0 { self.fallback.dense_partial.store(true, std::sync::atomic::Ordering::Relaxed); }
                 return Err(e);
             }
         }
@@ -536,7 +537,7 @@ impl Gpu {
         let rtc = ffi::Rtc::get().map_err(|e| anyhow::anyhow!("{e}")).context("HIP init").context("hiprtc is required to compile the kernels")?;
         let (maj, min) = rtc.version();
         let tag = format!("{maj}.{min}");
-        crate::say!("hip: {} ({arch}, wave{wave}, {} B shared memory a block)",
+        crate::say!("hip device {device}: {} ({arch}, wave{wave}, {} B shared memory a block)",
                   hip.device_name(device as i32), max_smem);
         // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a card's
         // matrix cores misbehave). Read once: the same value compiles the kernels and picks the WMMA-only launches.
@@ -597,7 +598,7 @@ impl Gpu {
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, fallback: Default::default(), att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)) })
     }
 
@@ -666,9 +667,11 @@ impl Gpu {
         self.use_dev();
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
-        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging). A short source that
+        // straddles a registration stages too: HIP checks the copy against the registration it finds at the start
+        // address, even one another device made.
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+        if (src.len() < RING_MIN && !ranges_overlap(&REGISTERED.read().unwrap(), s0, s1)) || self.host_is_pinned(src) {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
@@ -1005,6 +1008,40 @@ impl Drop for PinnedHost {
     fn drop(&mut self) { unsafe { (self.hip.host_free)(self.p) }; }
 }
 
+/// Host ranges `pin_host` registered on any device (start to end). HIP refuses a range that overlaps a registered
+/// one, and neighbouring tensors whose layers sit on different devices may share an edge page.
+static REGISTERED: std::sync::RwLock<std::collections::BTreeMap<usize, usize>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Registered ranges are disjoint, so the last one starting below `b` is the only one to check.
+fn ranges_overlap(registered: &std::collections::BTreeMap<usize, usize>, a: usize, b: usize) -> bool {
+    a < b && registered.range(..b).next_back().is_some_and(|(_, &e)| a < e)
+}
+
+/// The pages to register for `a..b`: the whole pages under it (so the tensor can be read in place), or without the
+/// edge pages another registration holds; None when nothing is left.
+fn register_range(a: usize, b: usize, registered: &std::collections::BTreeMap<usize, usize>) -> Option<(usize, usize)> {
+    const PAGE: usize = 4096;
+    if a == b { return None }
+    let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+    if !ranges_overlap(registered, pa, pb) { return Some((pa, pb)) }
+    let (pa, pb) = (a.next_multiple_of(PAGE), b & !(PAGE - 1));
+    (pa < pb && !ranges_overlap(registered, pa, pb)).then_some((pa, pb))
+}
+
+/// Ranges of every live `HipSharedHost`, which any device's `htod` may DMA from directly.
+static SHARED_HOST: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// A `SharedHost` of `.1` f32.
+struct HipSharedHost(PinnedHost, usize);
+
+impl crate::backend::SharedHost for HipSharedHost {
+    fn f32s(&mut self) -> &mut [f32] { unsafe { std::slice::from_raw_parts_mut(self.0.p.cast(), self.1) } }
+}
+
+impl Drop for HipSharedHost {
+    fn drop(&mut self) { SHARED_HOST.write().unwrap().retain(|&(s, _)| s != self.0.p as usize); }
+}
+
 /// Pinned host memory used as a ring for `htod`: a region is free again once the copy that read it has completed.
 struct Staging {
     /// Owns the pinned allocation; dropping it frees the ring.
@@ -1019,7 +1056,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.wait();
         if *KPROF { kprof_dump(); }
-        for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
+        for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; REGISTERED.write().unwrap().remove(&s); }
         // The runtime outlives this device (`ffi::HIP`), so what the device loaded goes here: 39 MB of host memory an
         // open, 22 MB of it the module. The graphs first, their nodes are this module's kernels.
         self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1072,9 +1109,16 @@ const MARKS: usize = 64;
 
 const ATT_QB: usize = 1024;
 const ATT_S_BYTES: usize = 768 << 20;
-static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static MOE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static MOE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The hipBLAS paths a device has given up on, and the marks of a failure partway through. Per device: on a split,
+/// one card's BLAS failure must not disable BLAS on another part of the pipeline, and the parts run on their own threads.
+#[derive(Default)]
+struct BlasFallback {
+    att: std::sync::atomic::AtomicBool,
+    moe: std::sync::atomic::AtomicBool,
+    moe_partial: std::sync::atomic::AtomicBool,
+    dense: std::sync::atomic::AtomicBool,
+    dense_partial: std::sync::atomic::AtomicBool,
+}
 const ATT_DENSE_MAX: usize = 1 << 40;
 const BLAS_W_BYTES: usize = 384 << 20;
 const MOE_BATCH: usize = 32;
@@ -1083,8 +1127,6 @@ const MOE_ITEMS_MAX: usize = 2048;
 const MOE_ITEM_US: f32 = 10.0;
 const DENSE_MIN: usize = 512;
 static DENSE_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_HIP_DENSE").map(|v| v != "0").unwrap_or(true));
-static DENSE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static DENSE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
 static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
@@ -1165,8 +1207,8 @@ fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::R
 }
 
 /// Free VRAM as the kernel driver counts it, for the amdgpu card at PCI address `bus`. When the runtime gives no
-/// address or no card has it, the card whose VRAM size is `total` (to 256 MiB; with two cards of one size that may be
-/// the other card). `hipMemGetInfo` counts only compute allocations, so the desktop and other graphics clients look
+/// address or no card has it, the card whose VRAM size is `total` (to 256 MiB; none when two cards have that size,
+/// either may be ours). `hipMemGetInfo` counts only compute allocations, so the desktop and other graphics clients look
 /// free to it and a budget taken from it squeezes them out (the compositor then fails to pin its framebuffer).
 /// Vulkan's memory budget already counts them.
 fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
@@ -1194,7 +1236,21 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
     });
     let at_bus = |dev: &std::path::Path, _| bus.is_some_and(|b| std::fs::canonicalize(dev).ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).is_some_and(|n| n == b));
-    free_where(&at_bus).or_else(|| free_where(&|_, t: usize| t.abs_diff(total) <= 256 << 20))
+    free_where(&at_bus).or_else(|| {
+        // Each card once: its `card*` and `renderD*` entries are one device.
+        let mut seen = std::collections::HashSet::new();
+        let cards = std::fs::read_dir("/sys/class/drm").ok()?.flatten().map(|e| e.path().join("device"))
+            .filter(|d| std::fs::canonicalize(d).is_ok_and(|c| seen.insert(c)));
+        unique_free_by_size(total, cards.filter_map(|d| Some((read(d.join("mem_info_vram_total"))?, read(d.join("mem_info_vram_used"))?))))
+    })
+}
+
+/// The free VRAM of the one card of `cards` (VRAM total, used) whose total is `total`; None when none or several are:
+/// two cards of one size give no way to tell which one the runtime opened.
+fn unique_free_by_size(total: usize, cards: impl Iterator<Item = (usize, usize)>) -> Option<usize> {
+    let mut sized = cards.filter(|&(t, _)| t.abs_diff(total) <= 256 << 20);
+    let (t, used) = sized.next()?;
+    sized.next().is_none().then(|| t.saturating_sub(used))
 }
 
 /// The kernel names to load: `cuda::kernel_names_with(false, true)` has the int8 GEMM (`gemmi_*`/`gemmis_*`), which
@@ -1216,11 +1272,11 @@ fn wmma_arch(arch: &str) -> bool {
 impl Gpu {
     fn pin_range(&self, data: &[u8], read_only: bool) -> anyhow::Result<bool> {
         self.use_dev();
-        const PAGE: usize = 4096;
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         let held = self.pinned.read().unwrap().iter().find(|&&(s, e, _, _)| s <= a && b <= e).map(|&(_, _, _, ro)| ro);
         if let Some(ro) = held { return Ok(!ro || read_only); }
-        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        let mut registered = REGISTERED.write().unwrap();
+        let Some((pa, pb)) = register_range(a, b, &registered) else { return Ok(false) };
         let mut flags = vec![ffi::HOST_REGISTER_PORTABLE];
         if read_only { flags.insert(0, ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE) }
         let mut last = 0;
@@ -1234,6 +1290,7 @@ impl Gpu {
                 }
                 let ro = f & ffi::HOST_REGISTER_READ_ONLY != 0;
                 self.pinned.write().unwrap().push((pa, pb, dev as u64, ro));
+                registered.insert(pa, pb);
                 return Ok(true);
             }
         }
@@ -1279,16 +1336,16 @@ impl Backend for Gpu {
         let dot2 = |g: &Gpu| g.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
         let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else { return dot2(self) };
         if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none() || self.int8_gemm(ty)
-            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || self.fallback.moe.load(std::sync::atomic::Ordering::Relaxed)
             || x_stride % 4 != 0 || y_stride % 4 != 0 || x_stride < cols || y_stride < rows {
             return dot2(self);
         }
-        MOE_PARTIAL.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.fallback.moe_partial.store(false, std::sync::atomic::Ordering::Relaxed);
         match self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act) {
             Ok(()) => Ok(()),
-            Err(e) if MOE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
+            Err(e) if self.fallback.moe_partial.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
             Err(e) => {
-                if !MOE_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if !self.fallback.moe.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::say!("hipblas experts: {e:#}; the dot2 kernel takes over");
                 }
                 dot2(self)
@@ -1335,15 +1392,17 @@ impl Backend for Gpu {
     /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
     fn unpin_host(&self, data: &[u8]) {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let mut registered = REGISTERED.write().unwrap();
         self.pinned.write().unwrap().retain(|&(s, e, _, _)| {
-            if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
+            if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; registered.remove(&s); return false; }
             true
         });
     }
-    /// `htod` from a range this registered reads `src` directly, without the ring.
+    /// A range this registered or a portable pinned hand-off: `htod` reads `src` directly, without the ring.
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         self.pinned.read().unwrap().iter().any(|&(s, e, _, _)| s <= a && b <= e)
+            || SHARED_HOST.read().unwrap().iter().any(|&(s, e)| s <= a && b <= e)
     }
     fn host_ptr(&self, data: &[u8]) -> Option<u64> {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
@@ -1357,9 +1416,12 @@ impl Backend for Gpu {
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
         anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
         self.wait()?;
-        let r = unsafe { (self.hip.memcpy)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
-                                           ffi::MEMCPY_D2H) };
-        self.hip.check(r, "hipMemcpyAsync(dtoh)")
+        // On this device's stream, not the null stream: a synchronous `hipMemcpy` there breaks a graph capture that
+        // another device of a split is recording at the same time.
+        let r = unsafe { (self.hip.memcpy_async)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
+                                                 ffi::MEMCPY_D2H, self.stream) };
+        self.hip.check(r, "hipMemcpyAsync(dtoh)")?;
+        self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize(dtoh)")
     }
 
     fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
@@ -1500,6 +1562,15 @@ impl Backend for Gpu {
         Ok((Buf::new(dev as u64, 4 * n, owner), host.cast()))
     }
 
+    /// Portable pinned memory for the prefill hand-off between the parts of a split: every device DMAs from it directly.
+    fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
+        let mut host: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_malloc)(&mut host, 4 * n.max(1), ffi::HOST_MALLOC_PORTABLE) }, "hipHostMalloc")?;
+        unsafe { std::ptr::write_bytes(host as *mut f32, 0, n) };
+        SHARED_HOST.write().unwrap().push((host as usize, host as usize + 4 * n));
+        Ok(Some(Box::new(HipSharedHost(PinnedHost { hip: self.hip.clone(), p: host }, n))))
+    }
+
     fn kv_words(&self, n: usize, hd: usize) -> usize { crate::cuda::kv_mode_words(self.kv_k_mode, n, hd) }
     fn kv_words_v(&self, n: usize, hd: usize) -> usize { crate::cuda::kv_mode_words(self.kv_v_mode, n, hd) }
 
@@ -1514,17 +1585,17 @@ impl Backend for Gpu {
         let (rows, cols) = (w.rows, w.cols);
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
         let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
-        let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
+        let take = *DENSE_ON && !self.fallback.dense.load(std::sync::atomic::Ordering::Relaxed) && !self.fallback.dense_partial.load(std::sync::atomic::Ordering::Relaxed)
             && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !self.int8_gemm(w.ty)
             && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
             && x_stride >= cols && y_stride >= rows;
         if take {
             match self.gemm_dense_blas(w, n, x, x_stride, y, y_stride, act & 3) {
                 Ok(()) => return Ok(()),
-                Err(e) if DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => return Err(e),
+                Err(e) if self.fallback.dense_partial.load(std::sync::atomic::Ordering::Relaxed) => return Err(e),
                 Err(e) => {
-                    if !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) { crate::say!("hipblas dense GEMM ({} {rows} x {cols}, {n} tokens): {e:#}; the dot2 kernel takes over", w.ty.name()); }
-                    DENSE_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if !self.fallback.dense.load(std::sync::atomic::Ordering::Relaxed) { crate::say!("hipblas dense GEMM ({} {rows} x {cols}, {n} tokens): {e:#}; the dot2 kernel takes over", w.ty.name()); }
+                    self.fallback.dense.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -1968,12 +2039,12 @@ impl Backend for Gpu {
     #[allow(clippy::too_many_arguments)]
     fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                          scale: f32, qm: u64, mw: usize, sink: u64, win: usize, pos: usize) -> anyhow::Result<()> {
-        if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+        if self.blas.is_some() && !self.fallback.att.load(std::sync::atomic::Ordering::Relaxed)
             && !turbo(self.kv_k_mode) && !turbo(self.kv_v_mode)
             && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
             match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
                 Ok(()) => return Ok(()),
-                Err(e) if !ATT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) => {
+                Err(e) if !self.fallback.att.swap(true, std::sync::atomic::Ordering::Relaxed) => {
                     crate::say!("hipblas attention: {e:#}; the flash kernel takes over");
                 }
                 Err(_) => {}
@@ -2243,6 +2314,89 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expert_pin_ranges_do_not_register_the_same_page_twice() {
+        let mut ranges = std::collections::BTreeMap::new();
+        let (a, b) = register_range(0x1080, 0x3080, &ranges).unwrap();
+        assert_eq!((a, b), (0x1000, 0x4000));
+        ranges.insert(a, b);
+        // The next tensor starts where the first ends. Trim the shared page, not the rest of the tensor.
+        assert_eq!(register_range(0x3080, 0x7080, &ranges), Some((0x4000, 0x7000)));
+        assert_eq!(register_range(0x1080, 0x3080, &ranges), None);
+        assert_eq!(register_range(0x3080, 0x3180, &ranges), None);
+        assert_eq!(register_range(0x7080, 0x7080, &ranges), None);
+    }
+
+    #[test]
+    fn short_uploads_straddling_a_pinned_page_are_not_pageable() {
+        let ranges = std::collections::BTreeMap::from([(0x1000, 0x4000), (0x5000, 0x6000)]);
+        assert!(ranges_overlap(&ranges, 0x3ff0, 0x4100));
+        assert!(ranges_overlap(&ranges, 0x4ff0, 0x5100));
+        assert!(ranges_overlap(&ranges, 0x0ff0, 0x7000));
+        assert!(!ranges_overlap(&ranges, 0x4000, 0x5000));
+        assert!(!ranges_overlap(&ranges, 0x4000, 0x4000));
+    }
+
+    #[test]
+    #[ignore = "requires two physical HIP GPUs and graph capture enabled"]
+    fn pinned_readback_does_not_interrupt_capture_on_another_device() -> anyhow::Result<()> {
+        assert!(!*NO_GRAPH && !*SYNC_EACH, "enable graph capture without per-launch sync for this test");
+        let (a, b) = (Gpu::new(0)?, Gpu::new(1)?);
+        let (x, y) = (a.alloc(4)?, a.alloc(4)?);
+        a.htod(&2.0f32.to_ne_bytes(), &y, 0)?;
+        let src = b.alloc(4)?;
+        b.htod(&3.0f32.to_ne_bytes(), &src, 0)?;
+        a.sync()?;
+        b.sync()?;
+        let mut hand = a.alloc_shared_host(1)?.context("pinned hand-off unavailable")?;
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let (ready, start) = std::sync::mpsc::channel();
+            let (done, wait) = std::sync::mpsc::channel();
+            let read = scope.spawn(move || -> anyhow::Result<_> {
+                start.recv()?;
+                let pinned = hand.f32s();
+                let raw = unsafe { std::slice::from_raw_parts_mut(pinned.as_mut_ptr().cast::<u8>(), 4) };
+                b.dtoh(&src, 0, raw)?;
+                done.send(())?;
+                // Do not destroy the sender's allocations or streams while the receiver is still capturing.
+                Ok((hand, b, src))
+            });
+            let capture = a.graph(1, &mut || {
+                anyhow::ensure!(a.capturing(), "expected graph capture");
+                a.add(x.addr(), y.addr(), 1)?;
+                ready.send(())?;
+                wait.recv()?;
+                Ok(())
+            });
+            drop(ready);
+            let (mut hand, _sender, _src) = read.join().unwrap()?;
+            capture?;
+            assert_eq!(hand.f32s(), [3.0], "readback into pinned memory allocated on the other device");
+            let a: &dyn Backend = &a;
+            assert_eq!(a.get::<f32>(&x, 0, 1)?, [2.0]);
+            a.put(hand.f32s(), &y, 0)?;
+            a.graph(1, &mut || anyhow::bail!("expected graph replay"))?;
+            assert_eq!(a.get::<f32>(&x, 0, 1)?, [5.0]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires two physical HIP GPUs"]
+    fn short_upload_straddles_another_devices_registered_page() -> anyhow::Result<()> {
+        const PAGE: usize = 4096;
+        let host: Vec<u8> = (0..3 * PAGE).map(|i| (i % 251) as u8).collect();
+        let start = host.as_ptr() as usize;
+        let aligned = start.next_multiple_of(PAGE) - start;
+        let (a, b) = (Gpu::new(0)?, Gpu::new(1)?);
+        anyhow::ensure!(a.pin_host(&host[aligned..aligned + PAGE])?, "host registration unavailable");
+        let src = &host[aligned + PAGE - 64..aligned + PAGE + 64];
+        let dst = b.alloc(src.len())?;
+        b.htod(src, &dst, 0)?;
+        assert_eq!((&b as &dyn Backend).get::<u8>(&dst, 0, src.len())?, src);
+        Ok(())
+    }
 
     /// The dense GEMV's launch is sized to ~2 blocks per CU: check the shapes the measurement covered on gfx1201
     /// (64 CUs, 8 warps per 256-thread block).
@@ -3023,10 +3177,15 @@ mod tests {
         let drm = drm_free(total, Some(&bus)).unwrap_or_else(|| panic!("no amdgpu card at {bus} in /sys/class/drm"));
         eprintln!("{bus}: {:.2} GB free by the driver, {:.2} GB by HIP", drm as f64 / 1e9, free as f64 / 1e9);
         assert!(drm <= total);
-        // The same card in another PCI function, which no card has: the size match finds the card.
-        let other = format!("{}{}", &bus[..bus.len() - 1], if bus.ends_with('7') { '6' } else { '7' });
-        let by_size = drm_free(total, Some(&other)).expect("the VRAM size finds the card when no card has the address");
-        assert!(by_size.abs_diff(drm) < 256 << 20, "{other}: {by_size} free, {bus}: {drm}");
+    }
+
+    /// Without an address, the VRAM size names the card only when no other card has that size.
+    #[test]
+    fn equal_capacity_is_not_a_device_identity() {
+        let card = 32usize << 30;
+        assert_eq!(unique_free_by_size(card, [(card, 5), (card / 2, 2)].into_iter()), Some(card - 5));
+        assert_eq!(unique_free_by_size(card, [(card, 5), (card, 23)].into_iter()), None);
+        assert_eq!(unique_free_by_size(card, [(card / 2, 2)].into_iter()), None);
     }
 
     /// The generated source compiles for this device through hiprtc (the CUDA source with `STRATA_HIP` taken).

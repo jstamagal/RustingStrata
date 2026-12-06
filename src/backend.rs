@@ -1,5 +1,5 @@
 //! Backend seam: device memory as `Buf` (an address plus whatever keeps the memory alive) and the kernel ops the
-//! model runs. Every op takes device addresses, so model code never sees backend types. `cuda` and `vulkan` implement it.
+//! model runs. Every op takes device addresses, so model code never sees backend types. CUDA, Vulkan and HIP implement it.
 
 use crate::quant::GgmlType;
 use crate::weights::Tensor;
@@ -61,25 +61,12 @@ unsafe impl Plain for u16 {}
 unsafe impl Plain for u8 {}
 unsafe impl Plain for u64 {}
 
-/// Device memory, recorded graphs and kernel ops. Host copies are synchronous; device work runs in queue order.
-/// Pointer arguments are device addresses; strides are in floats unless named otherwise.
-/// The backend `kind` ("cuda", "vulkan" or "hip") on GPU `device`; with no kind, CUDA if it loads, else Vulkan.
-/// Refuses a `--device` list with several indices on the HIP backend: `hip::Gpu` opens one device per process
-/// (`hipSetDevice` is per-thread, so every thread that calls into a `Gpu` reselects its card), so a split over two
-/// cards would run both layers on the first one.
-pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
-    if kind == Some("hip") && devices.len() > 1 {
-        anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
-    }
-    Ok(())
-}
-
-/// Opens every device of a `--device` list, after the check above. Callers open a list through this, not one device at a time.
+/// Opens every device of a `--device` list in the given order.
 pub fn open_all(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<Vec<Box<dyn Backend>>> {
-    check_devices(kind, devices)?;
     devices.iter().map(|&d| open(kind, d)).collect()
 }
 
+/// The backend `kind` ("cuda", "vulkan" or "hip") on GPU `device`; with no kind, CUDA if it loads, else Vulkan.
 pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend>> {
     match kind {
         Some("cuda") => Ok(Box::new(crate::cuda::Gpu::new(device)?)),
@@ -192,6 +179,8 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     Ok(())
 }
 
+/// Device memory, recorded graphs and kernel ops. Host copies are synchronous; device work runs in queue order.
+/// Pointer arguments are device addresses; strides are in floats unless named otherwise.
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -930,7 +919,7 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, check_margin, device_order};
+    use super::{check_margin, device_order};
 
     /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
     #[test]
@@ -940,14 +929,6 @@ mod tests {
         assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
         assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
         assert!(check_margin(0, 383 * M, 768 * M).is_err());
-    }
-
-    #[test]
-    fn hip_refuses_a_device_split_and_nothing_else() {
-        assert!(check_devices(Some("hip"), &[0, 1]).is_err());
-        assert!(check_devices(Some("hip"), &[0]).is_ok());
-        assert!(check_devices(Some("cuda"), &[0, 1]).is_ok());
-        assert!(check_devices(None, &[0, 1]).is_ok());
     }
 
     /// Identifiers are letters here. Two cards of one model have one name and two identifiers, so names play no part.
