@@ -1,7 +1,7 @@
 # HIP (ROCm) backend
 
 `--backend hip` runs RustingStrata on an AMD card through ROCm. Status: experimental. It was brought up on one card,
-an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured on that card.
+an RX 9070 XT (gfx1201) with ROCm 7.2.3. The speed tables below are from that card.
 
 The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 
@@ -31,14 +31,25 @@ those folders for the `hiprtc*`/`amdhip64*` name. Tested on TheRock 10.2 on Wind
 
 ```bash
 rustingstrata serve --model model.gguf --gpu --backend hip
+# Put half the transformer layers on each of two HIP devices
+rustingstrata serve --model model.gguf --gpu --backend hip --device 0,1 --tensor-split 1,1
 rustingstrata bench --model model.gguf --gpu --backend hip --pp 4096 --tg 48
 # measure chunk, MTP drafts and the short-prompt threshold once; later runs read strata-<model>-hip.json
 rustingstrata calibrate --model model.gguf --backend hip
 ```
 
 HIP is never picked on its own. Without `--backend hip`, CUDA opens when it loads, else Vulkan. The first line of
-output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)`. Every other flag is in
+output names the card: `hip device <index>: <card> (<gfx>, wave32, <N> B shared memory a block)`. Every other flag is in
 [USAGE.md](USAGE.md).
+
+For the main model loader, `--device 0,1` alone divides the layers by free VRAM. `--tensor-split 1,3`
+(or `--split 1,3`) gives about a quarter of the layers to the first listed device and the rest to the second.
+Each card computes its own layers; the hidden states cross through host memory at the boundary. This increases
+the VRAM available to a request without requiring peer access or splitting individual matrix operations.
+
+On two Radeon Pro V620 cards (gfx1030), Qwen4-35B-A3B Q8_0 served with all 10,240 experts resident at a 20/20-layer
+split. For Q4_0, an eight-position `score` check after chunked prefill matched the single-card top-five log
+probabilities exactly at both 20/20 and 10/30 layers (`--fixed-experts --mtp 0`).
 
 ## What works and what does not
 
@@ -51,7 +62,6 @@ HIP runs everything the Vulkan backend runs.
 
 Not supported:
 
-- A model split over two cards. `--device 0,1` is refused. Use CUDA or Vulkan for a split.
 - A card that reports a 64-wide wave. It is refused. Use `--backend vulkan`.
 - GigaChat 4 with the default expert budget on a 16 GB card. See
   [Run GigaChat 4 on a 16 GB card](#run-gigachat-4-on-a-16-gb-card).
@@ -390,7 +400,6 @@ expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 w
 | `cannot read the device's gfx architecture; set STRATA_HIP_ARCH (e.g. gfx1201)` | Set `STRATA_HIP_ARCH`. |
 | `HIP backend needs wave32; <gfx> reports warp size 64` | Use `--backend vulkan`. |
 | `HIP device N: M device(s) present` | Pass a `--device` index that exists. |
-| `the hip backend runs one device: --device 0,1 needs cuda or vulkan` | Pass one index, or use CUDA or Vulkan. |
 | `--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)` | Drop one of the two flags. |
 | `hiprtc (<gfx>): ...` and a compiler log | Open an issue with the full output. |
 | A fault that names no kernel | Rerun with `STRATA_HIP_SYNC=1`, or `STRATA_HIP_TRACE=1` if the process dies. |

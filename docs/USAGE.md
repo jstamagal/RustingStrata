@@ -154,6 +154,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--gpu` | off | Runs on the GPU. Experts that do not fit in VRAM run on the CPU. |
 | `--backend NAME` | `cuda` if it loads, else `vulkan` | `cuda`, `vulkan` or `hip` (AMD through ROCm, see [HIP.md](HIP.md)). |
 | `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
+| `--split SHARES`, `--tensor-split SHARES` | automatic | Relative shares of whole layers in `--device` order. See [Several GPUs](#several-gpus). |
 | `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
 | `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu` and `--fast-cpu` runs count physical cores (Linux, Windows and macOS), other runs logical ones. |
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
@@ -652,16 +653,18 @@ the model loaded with.
 rustingstrata serve --model model.gguf --gpu --device 0,1 --split 30,70
 ```
 
-`--device 0,1` splits the layers over the cards in proportion to their free VRAM, so more experts stay in VRAM. The
-cards run one after the other: one request gets more memory, not twice the speed of one card.
+`--device 0,1` splits whole layers over the cards in proportion to their free VRAM, so more experts stay in VRAM.
+Each generated token visits both cards in order; during prefill the cards can work on different chunks of a prompt.
 
-- `--split 30,70` (or `STRATA_SPLIT`) sets the share of the layers per card by hand, in `--device` order. Use it when
+- `--split 30,70` (also `--tensor-split 30,70` or `STRATA_SPLIT`) sets the shares in `--device` order. Use it when
   one card is slower or sits on a slow PCIe link. The load prints each card's layers and its host-to-VRAM copy rate.
-- An index is the same card on both backends. NVIDIA cards come first, as CUDA counts them: by default the fastest
+- CUDA and Vulkan use the same card indices. NVIDIA cards come first, as CUDA counts them: by default the fastest
   first, which is not the order of `nvidia-smi`. Then the other Vulkan devices, dedicated before integrated. The load
   prints the card of every index (`cuda device 1: ...` or `vulkan device 1: ...`).
 - The MTP head runs on the last device. EAGLE3 heads decode without drafts on a split.
-- `--backend hip` runs one device and refuses `--device 0,1`.
+- HIP uses the ROCm visible device order. For example, `--backend hip --device 1,0 --tensor-split 1,3` puts the first
+  quarter of the layers on HIP device 1 and the rest on device 0 (rounded to whole layers). The load names the card
+  of each part in that same order. Models with their own placement, such as Inkling 2 below, ignore the ratio.
 - `--rpc HOST:PORT` runs the first layers on a GPU in another machine. See [RPC.md](RPC.md).
 - `calibrate` ignores `--split` with a note. Each device order has its own file (`strata-<model>-dev0-1.json`,
   `-dev1-0.json`), so calibrate `--device 1,0` too to compare orders.
