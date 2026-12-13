@@ -1,0 +1,89 @@
+#version 460
+// Prefill attention for devices without cooperative matrices, tiled like llama.cpp's scalar FA: one workgroup
+// (256 threads, 8 warps) handles 32 (query head, query) tasks that share one KV head's tile. Eight lanes per dot
+// (D_split = 8), 32 dims a lane, three shuffle steps per key; the tile of BK K/V rows is dequantized into shared
+// once and every task reads it. Wave32 and non-turbo KV only: the host runs attn_prefill_tile otherwise. Local
+// carry from kiran-plasma-ai's RDNA2 fork: 1.7-1.9x prefill at 16K-32K on a V620 (gfx1030) over attn_prefill_tile.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(constant_id = 1) const uint HD = 128;  // 64, 128 or 256 (host spec constant)
+const uint DP = HD / 8u;                      // dims per lane: 8, 16 or 32
+const uint BK = 8192u / HD;                   // keys per tile: 128, 64 or 32
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
+shared float16_t skv[8192], svv[8192];
+
+// ldkv4 has no f16 branch: read four f16 cache values directly for KV_MODE 0.
+uvec2 tile_kv4(U16 c, uint off, uint hd, uint mode) {
+    if (mode == 0u) {
+        return uvec2(uint(c.v[off]) | (uint(c.v[off + 1u]) << 16),
+                     uint(c.v[off + 2u]) | (uint(c.v[off + 3u]) << 16));
+    }
+    return ldkv4(c, off, hd, mode);
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x, warp = WARP, lane = LANE, grp = lane >> 3u, dl = lane & 7u;
+    uint g = p.nh / p.nkv;                     // query heads per KV head
+    uint kvh = gl_WorkGroupID.y / p.hgroups, head_group = gl_WorkGroupID.y % p.hgroups;
+    uint q0 = gl_WorkGroupID.x * p.bq;
+    if (q0 >= p.t) return;                     // uniform in the workgroup: no barrier below has run
+    uint pos0 = uint(p.step.v[0]), last_max = pos0 + p.q_off + min(q0 + p.bq, p.t) - 1;
+    uint kvd = p.nkv * HD, kvo = kvh * HD;
+    // Warp w group grp owns task 4w + grp: one (head, query) pair per eight-lane group, kept for the whole kernel.
+    uint task = warp * 4u + grp;
+    uint head_local = task / p.bq, q_local = task % p.bq;
+    uint h = kvh * g + head_group * p.hper + head_local, q = q0 + q_local;
+    bool live = q < p.t && head_local < p.hper && head_group * p.hper + head_local < g;
+    uint qr = min(q, p.t - 1), hr = min(h, p.nh - 1), last_q = pos0 + p.q_off + q;
+    uint col0 = dl * DP;
+    float qv[32], acc[32], m = 0.0, l = 0.0;
+    bool first = true;
+    [[unroll]] for (uint j = 0; j < DP; j++) {
+        qv[j] = live ? p.q.v[(qr * p.nh + hr) * HD + col0 + j] * p.scale : 0.0;
+        acc[j] = 0.0;
+    }
+    for (uint k0 = 0; k0 <= last_max; k0 += BK) {
+        barrier();
+        for (uint i = tid * 4u; i < 8192; i += 256u * 4u) {
+            uint r = i / HD, c = i % HD, k = k0 + r;
+            bool ok = k <= last_max;
+            uint off = ok ? k * kvd + kvo + c : 0;
+            uvec2 kk = tile_kv4(p.kc, off, HD, KV_MODE), vv = tile_kv4(p.vc, off, HD, VKV_MODE);
+            vec2 ka = unpackFloat2x16(kk.x), kb = unpackFloat2x16(kk.y);
+            vec2 va = unpackFloat2x16(vv.x), vb = unpackFloat2x16(vv.y);
+            skv[i] = float16_t(ok ? ka.x : 0.0); skv[i + 1u] = float16_t(ok ? ka.y : 0.0);
+            skv[i + 2u] = float16_t(ok ? kb.x : 0.0); skv[i + 3u] = float16_t(ok ? kb.y : 0.0);
+            svv[i] = float16_t(ok ? va.x : 0.0); svv[i + 1u] = float16_t(ok ? va.y : 0.0);
+            svv[i + 2u] = float16_t(ok ? vb.x : 0.0); svv[i + 3u] = float16_t(ok ? vb.y : 0.0);
+        }
+        barrier();
+        // Subgroup ops must run in uniform control flow. All four eight-lane groups in the subgroup execute every
+        // key iteration; a task that does not see this key masks its own softmax update.
+        for (uint r = 0; r < BK; r++) {
+            uint k = k0 + r;
+            bool use = live && k <= last_q && !(p.win > 0 && k + uint(p.win) <= last_q)
+                && (uint64_t(p.qm) == 0 || qsa_bit(p.qm, p.mw, p.q_off + q, k));
+            float s = 0.0;
+            [[unroll]] for (uint j = 0; j < DP; j++) s += qv[j] * float(skv[r * HD + col0 + j]);
+            s += subgroupShuffleXor(s, 1u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 4u);
+            if (use) {
+                float mn = first ? s : max(m, s), c = first ? 0.0 : expf_(m - mn), e = expf_(s - mn);
+                l = first ? e : fma(l, c, e);
+                first = false;
+                [[unroll]] for (uint j = 0; j < DP; j++) acc[j] = fma(e, float(svv[r * HD + col0 + j]), acc[j] * c);
+                m = mn;
+            }
+        }
+    }
+    if (!live) return;
+    float sink_v = uint64_t(p.sink) != 0 ? p.sink.v[h] : uintBitsToFloat(0xff800000u);
+    float M = max(m, sink_v), sc = m == uintBitsToFloat(0xff800000u) ? 0.0 : expf_(m - M);
+    float den = l * sc + (uint64_t(p.sink) == 0 ? 0.0 : expf_(sink_v - M));
+    float inv = den > 0.0 ? fdiv(sc, den) : 0.0;
+    [[unroll]] for (uint j = 0; j < DP; j++) {
+        uint col = col0 + j;
+        float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[q * p.nh * 2 * HD + h * 2 * HD + HD + col]) : 1.0;
+        p.o.v[q * p.nh * HD + h * HD + col] = acc[j] * inv * gate;
+    }
+}

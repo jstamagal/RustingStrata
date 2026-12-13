@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_tile8", include_bytes!("spv/attn_prefill_tile8.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
@@ -1916,7 +1917,9 @@ impl Backend for Vk {
                     let hper = g.min(32);
                     let bq = 32 / hper;
                     let hgroups = g.div_ceil(hper);
-                    return self.run("attn_prefill_tile", &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                    // attn_prefill_tile8: eight lanes a dot, 256 threads; wave32 and plain f16/q8/q4 KV only.
+                    let tile = if !self.0.wave64 && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4 { "attn_prefill_tile8" } else { "attn_prefill_tile" };
+                    return self.run(tile, &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }
