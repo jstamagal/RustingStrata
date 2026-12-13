@@ -11,6 +11,8 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod calm;
+
 /// Word offsets inside one layer's mailbox. Flags sit on separate cache lines.
 pub const REQ: usize = 0;
 /// Tokens in the request (1 for decode, up to `TMAX` for a multi-token verify).
@@ -122,6 +124,7 @@ impl CpuWorker {
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
         let layers = moe_layers.clone();
+        let calm = calm::calm(gpu.name());
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
@@ -169,7 +172,8 @@ impl CpuWorker {
                         let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
                         skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
                     };
-                    let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                    let r = if calm { calm::wait_req(seq, req, skip, &st) } else { wait_req_hot(seq, req, skip, &st) };
+                    let Some(r) = r else { return };
                     if r != seq { continue; }
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
                     // acquire fence (no instruction on x86) would not keep them after the REQ load.
